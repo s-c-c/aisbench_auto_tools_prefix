@@ -10,6 +10,7 @@ from config import *
 from generate_dataset import *
 from save_file import get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
+from path_preservation import preserve_file_entry
 logging.getLogger().setLevel(logging.INFO)
 
 
@@ -409,70 +410,73 @@ if __name__ == '__main__':
         file.close()
         logging.info("train dataset created.")    
     
-    # 生成 aisbench 命令
-    ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
-    logging.info(f"test start, use command: {ais_bench_cmd}")
-    
-    # 执行命令    
-    if dataset_type == "prefix_cache":
-        # 前缀数据集测试
-        if prefix_test:
-            if not POD_INFO:
-                pod_info = [HOST_IP+":"+HOST_PORT]
-            else:
-                pod_info = POD_INFO
-            logging.info(f"pod_info: {pod_info}")
-            
-            logging.info(f"[开始] 前缀数据集测试")
-            # 前缀测试: request rate 固定为 0
-            modify_aisbench_api(str(dp), "1", request_rate_param="0")
-            dst_file = generate_test_dataset(src_file_prefix, dst_dir)
+    test_dataset_path = os.path.join(dst_dir, "test.jsonl")
+    logging.info(f"Temporarily replacing AISBench dataset: {test_dataset_path}")
+    with preserve_file_entry(test_dataset_path):
+        # 生成 aisbench 命令
+        ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
+        logging.info(f"test start, use command: {ais_bench_cmd}")
 
-            # 命中率计算
-            query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
+        # 执行命令
+        if dataset_type == "prefix_cache":
+            # 前缀数据集测试
+            if prefix_test:
+                if not POD_INFO:
+                    pod_info = [HOST_IP+":"+HOST_PORT]
+                else:
+                    pod_info = POD_INFO
+                logging.info(f"pod_info: {pod_info}")
 
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
-            logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
+                logging.info(f"[开始] 前缀数据集测试")
+                # 前缀测试: request rate 固定为 0
+                modify_aisbench_api(str(dp), "1", request_rate_param="0")
+                dst_file = generate_test_dataset(src_file_prefix, dst_dir)
 
-            query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
-            cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external,query_tokens_new,
-                                query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
-            
-            # 保存前缀测试结果
-            save_result(0, npu_num)
-            logging.info(f"[开始] 全量数据集测试")
-            # 命中率计算
-            query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
-            
-            modify_aisbench_api(concurrency,str(output_len))
-            dst_file = generate_test_dataset(src_file_data, dst_dir)
-            # 执行测试命令
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
-            logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
-            
-            query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
-            cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external, query_tokens_new,
-                                query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
-            
-        else:
-            logging.info(f"[开始] 全量数据集测试")
-            modify_aisbench_api(concurrency,str(output_len))
-            dst_file = generate_test_dataset(src_file_data, dst_dir)
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
-            logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
+                # 命中率计算
+                query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-    else:
-        logging.info(f"[开始] 全量数据集测试")
-        modify_aisbench_api(concurrency,str(output_len))
-        dst_file = generate_test_dataset(src_file_data, dst_dir)
-        if test_times > 1:
-            for test_time in range(test_times):
-                logging.info(f"Execution rounds: {test_time + 1}")
                 subprocess.run(ais_bench_cmd, shell=True, check=True)
-        else:
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
-        logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
+                logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
-    
-    # 保存结果
-    save_result(request_rate, npu_num)
+                query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
+                cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external,query_tokens_new,
+                                    query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
+
+                # 保存前缀测试结果
+                save_result(0, npu_num)
+                logging.info(f"[开始] 全量数据集测试")
+                # 命中率计算
+                query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
+
+                modify_aisbench_api(concurrency,str(output_len))
+                dst_file = generate_test_dataset(src_file_data, dst_dir)
+                # 执行测试命令
+                subprocess.run(ais_bench_cmd, shell=True, check=True)
+                logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
+
+                query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
+                cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external, query_tokens_new,
+                                    query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
+
+            else:
+                logging.info(f"[开始] 全量数据集测试")
+                modify_aisbench_api(concurrency,str(output_len))
+                dst_file = generate_test_dataset(src_file_data, dst_dir)
+                subprocess.run(ais_bench_cmd, shell=True, check=True)
+                logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
+
+        else:
+            logging.info(f"[开始] 全量数据集测试")
+            modify_aisbench_api(concurrency,str(output_len))
+            dst_file = generate_test_dataset(src_file_data, dst_dir)
+            if test_times > 1:
+                for test_time in range(test_times):
+                    logging.info(f"Execution rounds: {test_time + 1}")
+                    subprocess.run(ais_bench_cmd, shell=True, check=True)
+            else:
+                subprocess.run(ais_bench_cmd, shell=True, check=True)
+            logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
+
+        # 保存结果
+        save_result(request_rate, npu_num)
+    logging.info(f"Restored original AISBench dataset: {test_dataset_path}")
