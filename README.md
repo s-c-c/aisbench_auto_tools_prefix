@@ -84,6 +84,7 @@ POD_INFO = []
 | --length_std | int|输入长度标准差|
 | --length_min | int|输入长度最小值|
 | --length_max | int|输入长度最大值|
+| --spec-decode | bool |向AISBench透传`--spec-decode`参数，默认关闭|
 
 ### ※ 数据集生成逻辑
 
@@ -177,6 +178,14 @@ python3 aisbench_test.py --dataset "/mnt/path_to_dataset/medium2.jsonl" --output
 `
 python3 aisbench_test.py --dataset "/mnt/path_to_dataset/precision_dataset.jsonl" --output_len 1024 --concurrency 64 --request_rate 4 --test_accuracy
 `
+
+8、开启AISBench投机解码指标统计
+
+`
+python3 aisbench_test.py --dataset "/mnt/path_to_dataset/test.jsonl" --output_len 2048 --concurrency 10 --request_rate 0 --spec-decode
+`
+
+该开关会将`--spec-decode`原样传递给`ais_bench`。
 
 ## 四、结果获取
 

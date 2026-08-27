@@ -12,6 +12,7 @@ from save_file import get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
 from path_preservation import preserve_file_entry
 logging.getLogger().setLevel(logging.INFO)
+spec_decode = False
 
 
 def parse_arguments():
@@ -37,6 +38,7 @@ def parse_arguments():
     parser.add_argument("--length_std", type=float, default=None, help="gaussian std for variable length")
     parser.add_argument("--length_min", type=int, default=None, help="min length for uniform range or gaussian clip")
     parser.add_argument("--length_max", type=int, default=None, help="max length for uniform range or gaussian clip")
+    parser.add_argument("--spec-decode", action='store_true', default=False, help="enable AISBench spec decode metrics")
     return parser.parse_args()
 
 def symlink_force(target, link_name):
@@ -89,10 +91,11 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
     return prefix_jsonl_path, dataset_jsonl_path
 
 def generate_aisbench_command(DEFAULT_PERFORMANCE_TEST):
+    spec_decode_arg = " --spec-decode" if spec_decode else ""
     if test_accuracy:
-        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --work-dir {OUTPUT_DIR} --dump-eval-details"
+        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --work-dir {OUTPUT_DIR} --dump-eval-details{spec_decode_arg}"
     else:
-        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --mode perf --summarizer {DEFAULT_PERFORMANCE_TEST} --work-dir {OUTPUT_DIR} --debug --num-warmups 0 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log"
+        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --mode perf --summarizer {DEFAULT_PERFORMANCE_TEST} --work-dir {OUTPUT_DIR} --debug --num-warmups 0{spec_decode_arg} 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log"
     return ais_bench_cmd
 
 def generate_test_dataset(src_file, dst_dir):
@@ -324,6 +327,7 @@ if __name__ == '__main__':
     length_std = args.length_std
     length_min = args.length_min
     length_max = args.length_max
+    spec_decode = args.spec_decode
 
     # 初始化日志文件：清空 aisbench.log（新运行覆盖），aisbench_all.log 添加分隔符（续写）
     with open("aisbench.log", "w", encoding="utf-8") as f:
@@ -372,6 +376,7 @@ if __name__ == '__main__':
     logging.info(f"length_std: {length_std}")
     logging.info(f"length_min: {length_min}")
     logging.info(f"length_max: {length_max}")
+    logging.info(f"AISBench spec decode metrics: {spec_decode}")
 
     # 区分流式和非流式
     if test_type == "text":
