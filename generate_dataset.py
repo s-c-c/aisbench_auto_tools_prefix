@@ -12,6 +12,16 @@ except ImportError:
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
+
+def _fit_token_ids(tokens, target_len):
+    """截断过长输入，过短时按原顺序重复填充。"""
+    if not tokens:
+        raise ValueError("Cannot pad an empty token sequence")
+    if len(tokens) < target_len:
+        tokens = tokens * ((target_len + len(tokens) - 1) // len(tokens))
+    return tokens[:target_len]
+
+
 def create_dataset(tokenizer_path: str, input_len: int, number: int, prefix_flag):
 
     logging.info(f"加载tokenizer: {tokenizer_path}")
@@ -37,25 +47,13 @@ def create_dataset(tokenizer_path: str, input_len: int, number: int, prefix_flag
             # logging.info(f"生成数据集失败，请清空pick ids")
             break
 
-        # 根据需求调整长度：重复或截断
-        if len(tokens) >= input_len:
-            # 截断到 input_len
-            adjusted_tokens = tokens[:input_len]
-        else:
-            # 重复整个序列直到达到 input_len
-            repeat_times = (input_len + len(tokens) - 1) // len(tokens)
-            repeated_tokens = tokens * repeat_times
-            adjusted_tokens = repeated_tokens[:input_len]
+        adjusted_tokens = _fit_token_ids(tokens, input_len)
 
         # 解码回文本
         adjusted_text = tokenizer.decode(adjusted_tokens, skip_special_tokens=True)
-        final_len = len(tokenizer.encode(adjusted_text, add_special_tokens=False))
-        if final_len != input_len:
-            corrected_tokens = tokenizer.encode(adjusted_text, add_special_tokens=False)
-            if len(corrected_tokens) >= input_len:
-                corrected_tokens = corrected_tokens[:input_len]
-            else:
-                corrected_tokens = (corrected_tokens * ((input_len // len(corrected_tokens)) + 1))[:input_len]
+        corrected_tokens = tokenizer.encode(adjusted_text, add_special_tokens=False)
+        if len(corrected_tokens) != input_len:
+            corrected_tokens = _fit_token_ids(corrected_tokens, input_len)
             adjusted_text = tokenizer.decode(corrected_tokens, skip_special_tokens=True)
 
 
@@ -200,11 +198,7 @@ def _build_length_tag(input_len, length_mean, length_std, length_min, length_max
 def _truncate_or_pad_text(tokenizer, text, target_len):
     """将文本的 token 长度调整到 target_len（截断或重复填充）"""
     tokens = tokenizer.encode(text, add_special_tokens=False)
-    if len(tokens) >= target_len:
-        tokens = tokens[:target_len]
-    else:
-        repeat_times = (target_len + len(tokens) - 1) // len(tokens)
-        tokens = (tokens * repeat_times)[:target_len]
+    tokens = _fit_token_ids(tokens, target_len)
     return tokenizer.decode(tokens, skip_special_tokens=True)
 
 

@@ -82,9 +82,9 @@ def _get_field_name(keyword):
     return name_map.get(keyword, [])
 
 
-def get_data(aisbench_log, req_rate, npu_num):
+def get_data(aisbench_log, req_rate, npu_num, *, blank_missing=False):
     log_dir = ""
-    metrics = dict(DEFAULT_METRICS)
+    metrics = dict.fromkeys(DEFAULT_METRICS) if blank_missing else dict(DEFAULT_METRICS)
     try:
         with open(aisbench_log, 'r') as f_streaming:
             txt = f_streaming.readlines()

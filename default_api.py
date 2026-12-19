@@ -16,7 +16,8 @@ models = [
         batch_size=concurrency_for_replace,
         generation_kwargs=dict(
             temperature=0,
-            ignore_eos=True,
+            ignore_eos=ignore_eos_for_replace,
+            chat_template_kwargs=dict(enable_thinking=enable_thinking_for_replace),
         )
     )
 ]

@@ -1,9 +1,12 @@
 import os, errno
 import sys
 import argparse
+import json
 import re
 import logging
 import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from config import *
@@ -15,20 +18,32 @@ logging.getLogger().setLevel(logging.INFO)
 spec_decode = False
 
 
+def _parse_bool(value):
+    if value.lower() in ("true", "1"):
+        return True
+    if value.lower() in ("false", "0"):
+        return False
+    raise argparse.ArgumentTypeError("expected true, false, 1 or 0")
+
+
 def parse_arguments():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--input_len', type=int, default=3500, help="input token length")
-    parser.add_argument("--output_len", type=str, default="1500", help="output token length")
-    parser.add_argument("--data_num", type=int, default=8192, help="dataset number")
+    parser.add_argument("--input_len", "--input-len", type=int,
+                        help="input tokens (custom_chat: omit to preserve original messages)")
+    parser.add_argument("--output_len", "--output-len", type=str, default="1500", help="maximum output tokens")
+    parser.add_argument("--ignore_eos", "--ignore-eos", nargs="?", const=True, type=_parse_bool,
+                        metavar="true|false", help="ignore EOS for fixed output, or false to stop at EOS. "
+                        "Default: true for GSM8K and fixed input custom_chat, false for raw custom_chat")
+    parser.add_argument("--data_num", type=int, help="sample count (default: all for custom_chat, otherwise 8192)")
     parser.add_argument("--concurrency", type=str, default="2048", help="max concurrency")
     parser.add_argument("--request_rate", type=str, default="0", help="request rate")
     parser.add_argument("--test_type", type=str, default="stream", help="text or stream")
     parser.add_argument("--dataset", type=str, default="none", help="dataset path")
     parser.add_argument("--repeat", type=int, default=1, help="number of test repeat times")
-    parser.add_argument("--enable_think", action='store_true', default=False, help="enable thinking for ds v3.1")
+    parser.add_argument("--enable_think", action='store_true', default=False, help="enable thinking (including custom_chat)")
     parser.add_argument("--test_accuracy", action='store_true', default=False, help="test accuracy")
     parser.add_argument("--npu_num", type=int, default=1, help="npu numbers")
-    parser.add_argument("--dataset_type", type=str, default="normal", help="normal or prefix_cache")
+    parser.add_argument("--dataset_type", default="normal", help="normal, prefix_cache or custom_chat")
     parser.add_argument("--prefix_num", type=int, default=1, help="prefix numbers")
     parser.add_argument("--repeat_rate", type=str, default="0", help="dataset repeat rate")
     parser.add_argument("--prefix_test", action='store_true', default=False, help="test prefix dataset firstly")
@@ -39,7 +54,119 @@ def parse_arguments():
     parser.add_argument("--length_min", type=int, default=None, help="min length for uniform range or gaussian clip")
     parser.add_argument("--length_max", type=int, default=None, help="max length for uniform range or gaussian clip")
     parser.add_argument("--spec-decode", action='store_true', default=False, help="enable AISBench spec decode metrics")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.ignore_eos is None:
+        # Preserve the output policy of commands written before this switch.
+        args.ignore_eos = args.dataset_type != "custom_chat" or args.input_len is not None
+    if args.dataset_type != "custom_chat":
+        if args.input_len is None:
+            args.input_len = 3500
+        if args.data_num is None:
+            args.data_num = 8192
+        return args
+
+    if args.input_len is not None and args.input_len < 1:
+        parser.error("--input_len must be positive")
+    if args.test_accuracy or args.prefix_test:
+        parser.error("custom_chat supports perf only, without --prefix_test or --test_accuracy")
+    if args.test_type not in ("stream", "text"):
+        parser.error("--test_type must be stream or text")
+    if args.repeat < 1 or args.npu_num < 1:
+        parser.error("--repeat and --npu_num must be positive")
+    try:
+        args.concurrency = int(args.concurrency)
+        args.output_len = int(args.output_len)
+        args.request_rate = float(args.request_rate)
+    except ValueError:
+        parser.error("custom_chat requires integer --concurrency/--output_len and numeric --request_rate")
+    if min(args.concurrency, args.output_len) < 1 or not 0 <= args.request_rate <= 64000:
+        parser.error("invalid concurrency, output length or request rate")
+    if args.data_num is not None and args.data_num < 1:
+        parser.error("--data_num must be positive")
+    path = Path(args.dataset).expanduser()
+    if not path.is_file() or path.suffix != ".jsonl":
+        parser.error("custom_chat requires --dataset pointing to an existing .jsonl file")
+    # CustomDataset can otherwise silently select fewer prompts than requested.
+    count = 0
+    with path.open(encoding="utf-8-sig") as source:
+        for count, line in enumerate(source, 1):
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                parser.error(f"{path}:{count}: {exc}")
+            if not isinstance(row, dict) or not row.get("prompt"):
+                parser.error(f"{path}:{count}: missing or empty prompt")
+            if count == args.data_num:
+                break
+    if not count or (args.data_num is not None and count < args.data_num):
+        parser.error(f"{path}: found {count} rows, expected at least {args.data_num or 1}")
+    args.dataset = str(path.resolve())
+    return args
+
+
+def run_custom_chat(args):
+    model = dict(
+        path=MODEL_PATH, model=MODEL_NAME, host_ip=HOST_IP, host_port=int(HOST_PORT),
+        api_key=API_KEY, stream=args.test_type == "stream", batch_size=args.concurrency,
+        max_out_len=args.output_len, request_rate=args.request_rate, retry=2,
+        generation_kwargs=dict(
+            temperature=0.0, top_p=1.0, seed=0, ignore_eos=args.ignore_eos,
+            chat_template_kwargs=dict(enable_thinking=args.enable_think),
+        ),
+    )
+    template = Path(__file__).resolve().with_name("custom_chat_perf.py")
+    # Replace tokens in one pass so values containing quotes, backslashes
+    # or another placeholder are preserved as Python literals.
+    prompt = "dict(type=CorpusQAPromptTemplate)"
+    if args.input_len is not None:
+        prompt = repr(dict(type="fixed_chat_template.FixedLengthChatTemplate",
+                           tokenizer_path=MODEL_PATH, input_len=args.input_len,
+                           enable_thinking=args.enable_think))
+    values = {'"dataset_path_for_replace"': repr(args.dataset), "model_config_for_replace": repr(model),
+              "prompt_template_for_replace": prompt}
+    rendered = re.sub(
+        "|".join(map(re.escape, values)),
+        lambda match: values[match[0]],
+        template.read_text(encoding="utf-8"),
+    )
+    with TemporaryDirectory(prefix="aisbench_chat_") as directory:
+        config_path = Path(directory) / template.name
+        config_path.write_text(rendered, encoding="utf-8")
+        run_chat_command(args, config_path)
+    save_result(args.request_rate, args.npu_num, blank_missing=True)
+
+
+def run_chat_command(args, config_path):
+    command = [
+        "ais_bench", str(config_path),
+        "-m", "perf", "--work-dir", OUTPUT_DIR, "--debug", "--num-warmups", "0",
+    ]
+    if args.data_num is not None:
+        command.extend(["--num-prompts", str(args.data_num)])
+    if args.spec_decode:
+        command.append("--spec-decode")
+
+    env = os.environ.copy()
+    if args.input_len is not None:
+        # AISBench may load the template in a worker with a different cwd.
+        root = str(Path(__file__).resolve().parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (root, env.get("PYTHONPATH"))))
+    logging.info("custom_chat dataset=%s, prompts=%s, concurrency=%s, input_len=%s, max_out_len=%s, ignore_eos=%s",
+                 args.dataset, args.data_num or "all", args.concurrency,
+                 args.input_len or "original", args.output_len, args.ignore_eos)
+    for index in range(args.repeat):
+        logging.info("custom_chat round %d/%d", index + 1, args.repeat)
+        # Keep raw metric lines for save_result and propagate the actual AISBench exit code.
+        with open("aisbench.log", "a", buffering=1) as log, open("aisbench_all.log", "a", buffering=1) as history:
+            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True) as process:
+                for line in process.stdout:
+                    sys.stdout.write(line)
+                    log.write(line)
+                    history.write(line)
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command)
+
 
 def symlink_force(target, link_name):
     logging.info(f"make symlink: {link_name} ==> {target}")
@@ -106,14 +233,14 @@ def generate_test_dataset(src_file, dst_dir):
     symlink_force(src_file, dst_file)
     return
 
-def save_result(request_rate, npu_num):
+def save_result(request_rate, npu_num, *, blank_missing=False):
     aisbench_log_dir = "aisbench.log"
     filename = "aisbench_result.csv"
-    ans, log_dir=get_data(aisbench_log_dir,request_rate,npu_num)
+    ans, log_dir = get_data(aisbench_log_dir, request_rate, npu_num, blank_missing=blank_missing)
     save_log(aisbench_log_dir, log_dir)
     save_csv(ans, filename)
 
-def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
+def modify_aisbench_api(concurrency, output_len, request_rate_param=None, *, ignore_eos=True):
     if request_rate_param is None:
         request_rate_param = request_rate
     file_default = open("default_api.py", 'r+')
@@ -130,13 +257,8 @@ def modify_aisbench_api(concurrency, output_len, request_rate_param=None):
         tt = re.sub("port_for_replace", HOST_PORT, tt)
         tt = re.sub("outputlen_for_replace", output_len, tt)
         tt = re.sub("concurrency_for_replace", concurrency, tt)
-        if test_accuracy:
-            generation_kwargs = "temperature=0.6,\n\t\t\ttop_p = 0.95"
-        else:
-            generation_kwargs = "temperature=0,\n\t\t\tignore_eos=True"
-        if enable_think:
-            generation_kwargs = generation_kwargs + ",\n\t\t\tchat_template_kwargs={\"enable_thinking\": True}"
-        tt = re.sub("generation_kwargs_for_replace", generation_kwargs.expandtabs(4), tt)
+        tt = tt.replace("enable_thinking_for_replace", str(enable_think))
+        tt = tt.replace("ignore_eos_for_replace", str(ignore_eos))
         print(tt, end='')
         file_temp.write(tt)
     file_default.close()
@@ -342,6 +464,10 @@ if __name__ == '__main__':
     logging.info("aisbench.log has been cleared for this run.")
     logging.info("aisbench_all.log separator added for this run.")
 
+    if dataset_type == "custom_chat":
+        run_custom_chat(args)
+        sys.exit(0)
+
     # 变长参数校验
     if (length_mean is None) ^ (length_std is None):
         raise ValueError("length_mean 和 length_std 必须同时提供或同时不提供")
@@ -363,7 +489,8 @@ if __name__ == '__main__':
     logging.info(f"request rate: {request_rate}")
     logging.info(f"test type: {test_type}")
     logging.info(f"test_times: {test_times}")
-    logging.info(f"v3.1 enable_think: {enable_think}")
+    logging.info(f"enable_think: {enable_think}")
+    logging.info(f"ignore_eos: {args.ignore_eos}")
     logging.info(f"accuracy test: {test_accuracy}")
     logging.info(f"npu numbers: {npu_num}")
     logging.info(f"prefix numbers: {prefix_num}")
@@ -434,7 +561,7 @@ if __name__ == '__main__':
 
                 logging.info(f"[开始] 前缀数据集测试")
                 # 前缀测试: request rate 固定为 0
-                modify_aisbench_api(str(dp), "1", request_rate_param="0")
+                modify_aisbench_api(str(dp), "1", request_rate_param="0", ignore_eos=args.ignore_eos)
                 dst_file = generate_test_dataset(src_file_prefix, dst_dir)
 
                 # 命中率计算
@@ -453,7 +580,7 @@ if __name__ == '__main__':
                 # 命中率计算
                 query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-                modify_aisbench_api(concurrency,str(output_len))
+                modify_aisbench_api(concurrency, str(output_len), ignore_eos=args.ignore_eos)
                 dst_file = generate_test_dataset(src_file_data, dst_dir)
                 # 执行测试命令
                 subprocess.run(ais_bench_cmd, shell=True, check=True)
@@ -465,14 +592,14 @@ if __name__ == '__main__':
 
             else:
                 logging.info(f"[开始] 全量数据集测试")
-                modify_aisbench_api(concurrency,str(output_len))
+                modify_aisbench_api(concurrency, str(output_len), ignore_eos=args.ignore_eos)
                 dst_file = generate_test_dataset(src_file_data, dst_dir)
                 subprocess.run(ais_bench_cmd, shell=True, check=True)
                 logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
         else:
             logging.info(f"[开始] 全量数据集测试")
-            modify_aisbench_api(concurrency,str(output_len))
+            modify_aisbench_api(concurrency, str(output_len), ignore_eos=args.ignore_eos)
             dst_file = generate_test_dataset(src_file_data, dst_dir)
             if test_times > 1:
                 for test_time in range(test_times):
